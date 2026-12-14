@@ -1,7 +1,7 @@
 #ifndef PINS_H
 #define PINS_H
 
-// UNCOMMENT the line below when flashing the devboard
+// COMMENT OUT the line below when flashing the devboard
 #define IS_LILYGO_T3
 
 #ifdef IS_LILYGO_T3
@@ -34,7 +34,12 @@
     /* * --- DOOR SENSOR/REED SWITCH ---
     * The pins relating to the door reed switch
     */
-    #define RS_PIN      2   // GPIO pin that the switch is attached to;
+    #define RS_PIN      2   // GPIO pin that the switch is attached to; HIGH = door closed
+
+    /* * --- BATTERY ---
+    * The battery is hardwired through a 1/2 voltage divider.
+    */
+    #define BATTERY_PIN 35
 
     /* * --- ESP32-CAM CONTROLLER CONNECTIONS (UART) ---
     * 
@@ -50,5 +55,6 @@
     #define SPI_MOSI    23  
 
     #define RS_PIN      27
+    #define BATTERY_PIN 35
 #endif
 #endif

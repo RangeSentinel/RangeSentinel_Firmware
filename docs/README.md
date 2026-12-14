@@ -56,9 +56,8 @@ struct NodeRecord {
     MeshPacket lastPacket;
     char nodeName[20];
     uint8_t MACAddress[6];
-    unsigned long lastSeen;  // local timestamp
-    bool hasActiveAlert;     // global alert status for the node (live status)
-    bool alertLatched;       // tracks if an alert hasn't been cleared yet
+    unsigned long lastSeen;  // millis() when last heard from; 0 = not since boot
+    uint8_t latchedAlerts;   // alertBit(type) of each alert not yet acknowledged
 };
 ```
 
@@ -69,7 +68,8 @@ We hold two distinct files in Flash memory to ensure system state survives power
 ### db_backup.json (Live Status)
 Stores the complete, raw state of each active node, including sensitive metadata required for network operations.
 
-Updates when a new event occurs or a setting is changed.
+Saved at most every 5 minutes after sensor updates, and right away after a rename or acknowledgement.
+`latched` is a bitmask: bit 1 = door, bit 2 = motion, bit 3 = battery.
 
 Formatted as a JSON array of objects:
 
@@ -80,8 +80,7 @@ Formatted as a JSON array of objects:
     "name": "Front Gate",
     "ls": 154200,
     "mId": 42,
-    "alert": false,
-    "latched": false,
+    "latched": 0,
     "mac": "AA:BB:CC:11:22:33",
     "sensors": [
       { "type": "door", "val": true, "alert": false },
@@ -94,19 +93,17 @@ Formatted as a JSON array of objects:
 ### history_backup.json (Event Log)
 Stores the circular buffer history to show an activity feed.
 
-Formatted in JSON with a metadata header containing the current location of the head and a data array.
+Formatted in JSON as a data array ordered oldest to newest.
 
 ```cpp
 {
-    "head": 3,
     "data": [
         { 
             "id": 1, 
             "name": "Front Gate", 
             "ls": 150000,
-            "mId": 40, 
-            "alert": true,
-            "latched": true,
+            "mId": 40,
+            "latched": 4,
             "mac": "AA:BB:CC:11:22:33",
             "sensors": [
                 { "type": "motion", "val": true, "alert": true }
@@ -129,9 +126,12 @@ Provides the live status of all nodes. Automatically calculates connection statu
     "id": 1,
     "name": "Front Gate",
     "type": "sensor",
+    "mac": "AA:BB:CC:11:22:33",
+    "alert": false,
     "status": "Online",
+    "timeAgo": 4200,
     "sensors": [
-      { "type": "battery", "value": 97.12 },
+      { "type": "battery", "value": 97 },
       { "type": "door", "value": "Open" }
     ]
   }
@@ -139,7 +139,7 @@ Provides the live status of all nodes. Automatically calculates connection statu
 ```
 
 ### GET /web/alerts (Active Notifications)
-A minimalist endpoint used by the frontend to poll for unacknowledged alerts. Only returns nodes where alertLatched is true.
+A minimalist endpoint used by the frontend to poll for unacknowledged alerts. Only returns nodes with latched alerts.
 
 ```json
 [
@@ -155,12 +155,20 @@ A minimalist endpoint used by the frontend to poll for unacknowledged alerts. On
 ### POST /web/rename (Update Node Name)
 Updates a node's custom name and immediately triggers a database backup to persistent storage.
 
-Params: id (integer), name (string limit 20 chars).
+Params: id (integer), name (string, truncated to 19 chars).
 
 ### POST /web/ack (Acknowledge Alert)
-Clears the alertLatched flag for a specific node, removing it from the alerts endpoint.
+Clears the latched alerts of a specific node, removing it from the alerts endpoint.
 
 Params: id (integer).
+
+### GET /web/history (Event Log)
+Returns the event log as an array of full records (same format as db_backup.json), newest first.
+
+### POST /web/wifi-password (Change Access Point Password)
+Saves the new password to flash and restarts the access point with it about a second later.
+
+Params: password (string, 8 to 63 chars).
 
 # 4. Schema Translation Tables
 
@@ -171,8 +179,7 @@ Params: id (integer).
 | lastPacket.messageId | mId | int | Message number |
 | nodeName | name | string | Custom Name |
 | lastSeen | ls | long | Timestamp since booted in milliseconds |
-| hasActiveAlert | alert | bool | True if currently in an alert state |
-| alertLatched | latched | bool | True if an alert has been sent but not cleared |
+| latchedAlerts | latched | int | Bitmask of alerts not yet cleared |
 | MACAddress | mac | string | 6-byte hardware MAC converted to a string |
 | type | type | string | Enum converted to string ("door", "motion", "batt", etc.) |
 | payload | val | mixed | Raw value (bool, float, or int depending on type) |
@@ -181,6 +188,9 @@ Params: id (integer).
 | JSON Key | Source / Logic | Description |
 | :--- | :--- | :--- |
 | type | nodeID == 1 ? "viewing" : "sensor" | Categorizes the node for UI icons |
-| status | millis() - lastSeen < 30000 | "Online" if seen within 30s, else "Offline" |
-| value | getBatteryPercentageFromV() | Battery voltage automatically converted to 0-100% |
+| mac | MACAddress | MAC formatted as a string |
+| alert | latchedAlerts != 0 | True while the node has an unacknowledged alert |
+| status | millis() - lastSeen < 300000 | "Online" if seen within 5 minutes, else "Offline" |
+| timeAgo | millis() - lastSeen | Milliseconds since last heard from; null if not seen since boot |
+| value | batteryPercent() | Battery voltage automatically converted to 0-100% |
 | value | asBool ? "Closed" : "Open" | Door state converted to a readable string |
