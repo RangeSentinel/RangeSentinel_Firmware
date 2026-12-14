@@ -1,67 +1,37 @@
-///////////////////////////////////////
-//            query.js               //
-///////////////////////////////////////
-// This file contains logic that handles
-// HTTP queries.
+// HTTP helpers for the viewing node's /web API.
+// URLs are relative so the page works under any host name the node is reached by.
 
-const HOST_ADDRESS = "range-sentinel.com";
-const HOST_PORT = "80";
+function withParams(path, params) {
+  const query = Object.entries(params)
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    .join("&");
+  return query ? `${path}?${query}` : path;
+}
 
-// Generic function to query GET
-async function http_get(uri) {
+// Returns the parsed JSON body, or null if the request failed.
+async function getJson(path) {
   try {
-    const response = await fetch(uri);
-    if (!response.ok) {
-      throw new Error(`Response status: ${response.status}`);
-    }
-    return response;
+    const response = await fetch(path);
+    if (response.ok) return await response.json();
+    console.error(`${path}: HTTP ${response.status}`);
   } catch (error) {
-    console.error(error.message);
+    console.error(`${path}: ${error.message}`);
+  }
+  return null;
+}
+
+// Returns { ok, text } so callers can show the server's error message.
+async function post(path, params) {
+  try {
+    const response = await fetch(withParams(path, params), { method: "POST" });
+    return { ok: response.ok, text: await response.text() };
+  } catch (error) {
+    return { ok: false, text: "Could not reach the viewing node" };
   }
 }
 
-async function http_post(uri) {
-  try {
-    const response = await fetch(uri, {
-      method: "POST"
-    });
-    if (!response.ok) {
-      throw new Error(`Response status: ${response.status}`);
-    }
-    return response;
-  } catch (error) {
-    console.error(error.message);
-  }
-}
-
-export function ping_backend() {
-  console.log(`Trying to reach backend at ${HOST_ADDRESS}:${HOST_PORT}`)
-  return http_get(`http://${HOST_ADDRESS}:${HOST_PORT}/web/ping`);
-}
-
-export function get_nodes() {
-  return http_get(`http://${HOST_ADDRESS}:${HOST_PORT}/web/nodes`);
-}
-
-export function get_node_by_id(nodeid) {
-  return http_get(`http://${HOST_ADDRESS}:${HOST_PORT}/web/node?id=${nodeid}`);
-}
-
-export function get_node_alert(){
-  return http_get(`http://${HOST_ADDRESS}:${HOST_PORT}/web/alerts`);
-}
-export function get_node_notification(){
-  return http_get(`http://${HOST_ADDRESS}:${HOST_PORT}/web/notification`);
-}
-
-export function acknowledge_alert(node_id) {
-  return http_post(`http://${HOST_ADDRESS}:${HOST_PORT}/web/ack?id=${node_id}`);
-}
-
-export function set_wifi_password(newPassword) {
-  return http_post(`http://${HOST_ADDRESS}:${HOST_PORT}/web/wifi-password?password=${newPassword}`);
-}
-
-export function rename_node(node_id, new_name) {
-  return http_post(`http://${HOST_ADDRESS}:${HOST_PORT}/web/rename?id=${node_id}&name=${new_name}`);
-}
+export const getNodes = () => getJson("/web/nodes");
+export const getAlerts = () => getJson("/web/alerts");
+export const acknowledgeAlert = (id) => post("/web/ack", { id });
+export const renameNode = (id, name) => post("/web/rename", { id, name });
+export const setWifiPassword = (password) => post("/web/wifi-password", { password });

@@ -1,125 +1,100 @@
 #include "hardware_manager.h"
-#include "shared_types.h"
 #include "database_manager.h"
 
-#pragma region VARIABLES
-// --- RADIO COMM ---
-RH_RF95 rf95(RFM95_CS, RFM95_INT); // radio driver
-RHMesh* manager;
-double messagesSent = 0;
+#include <WiFi.h>
+#include <Wire.h>             // I2C for the screen
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <SPI.h>              // bus to the SX1276 LoRa chip
+#include <RH_RF95.h>          // physical layer driver (SX1276)
+#include <RHMesh.h>           // network layer (routing/mesh)
+
+#define SCREEN_WIDTH        128
+#define SCREEN_HEIGHT       64
+#define SCREEN_BRIGHTNESS   255 // 0 is darkest, 255 is brightest
+#define SEND_ATTEMPTS       3
+
+uint8_t nodeID = UNASSIGNED_ID;
+
+static RH_RF95 rf95(RFM95_CS, RFM95_INT);
+static RHMesh manager(rf95, UNASSIGNED_ID);
+static uint32_t messagesSent = 0;
+static Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 // --- SCREEN ---
-#ifdef IS_LILYGO_T3
-    Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
-    int brightness = 255;
-#endif
-
-// --- DOOR SENSOR ---
-int prevRSState = -1; // Set to -1 so it prints the initial state once
-int currentRSState = 0;
-#pragma endregion
-
-#pragma region FUNCTIONS
-// --- SCREEN ---
-void setupScreen(){
-    Wire.begin(OLED_SDA, OLED_SCL); 
-    if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) { 
+void setupScreen() {
+    Wire.begin(OLED_SDA, OLED_SCL);
+    if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
         Serial.println(F("OLED failed to initialize"));
-        while(true);
+        while (true) delay(1000);
     }
-
-    // 0 is darkest, 255 is brightest
     display.ssd1306_command(SSD1306_SETCONTRAST);
-    display.ssd1306_command(brightness);
+    display.ssd1306_command(SCREEN_BRIGHTNESS);
 
-    // put starting message
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
-    
-    // --- Starting Message (Redesigned & Centered) ---
-    
-    // Line 1: RANGE SENTINEL (Size 1)
-    // 14 chars * 6px = 84px. (128 - 84) / 2 = 22
+
+    // Centered text: each character is 6px wide per text size unit
     display.setTextSize(1);
     display.setCursor(22, 10);
     display.println(F("RANGE SENTINEL"));
 
-    // Line 2: VIEWER (Size 2)
-    // 6 chars * 12px = 72px. (128 - 72) / 2 = 28
     display.setTextSize(2);
     display.setCursor(28, 25);
     display.println(F("VIEWER"));
 
-    // Decorative Divider (aesthetic touch)
     display.drawFastHLine(34, 45, 60, SSD1306_WHITE);
 
-    // Line 3: System Booting (Size 1)
-    // 14 chars * 6px = 84px. (128 - 84) / 2 = 22
     display.setTextSize(1);
     display.setCursor(22, 52);
     display.print(F("SYSTEM BOOTING"));
 
     display.display();
-    
-    analogReadResolution(12); // ESP32 ADC is 12-bit (0-4095)
 }
 
 void updateScreen() {
+    float voltage = getBatteryVoltage();
+    int pct = batteryPercent(voltage);
+
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
 
-    // --- 1. HEADER BAR ---
+    // --- HEADER: title + number of phones connected to the access point ---
     display.setTextSize(1);
     display.setCursor(0, 0);
     display.print("RANGE SENTINEL");
-
-    // Client Icon + Count (Phones connected to AP)
-    int clientCount = WiFi.softAPgetStationNum();
-    display.drawCircle(115, 2, 2, SSD1306_WHITE); 
-    display.drawRect(112, 5, 7, 2, SSD1306_WHITE); 
-    display.setCursor(121, 0); 
-    display.printf("%d", clientCount);
-
+    display.drawCircle(115, 2, 2, SSD1306_WHITE);
+    display.drawRect(112, 5, 7, 2, SSD1306_WHITE);
+    display.setCursor(121, 0);
+    display.printf("%d", WiFi.softAPgetStationNum());
     display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
 
-    // --- 2. PRIMARY DATA (Centered) ---
-    display.setTextSize(1);
+    // --- BATTERY PERCENTAGE (centered for 1, 2 or 3 digits) ---
     display.setCursor(22, 18);
     display.print("Internal Power");
-
-    int pct = getBatteryPercentage();
-    int xPos = (pct >= 100) ? 28 : (pct < 10) ? 46 : 37; // Handles 1, 2, or 3 digits
-    
     display.setTextSize(3);
-    display.setCursor(xPos, 30);
+    display.setCursor(pct >= 100 ? 28 : pct < 10 ? 46 : 37, 30);
     display.printf("%d%%", pct);
 
-    // --- 3. FOOTER DATA (LoRa Mesh Status) ---
+    // --- FOOTER: mesh icon, node count and voltage ---
     display.drawLine(0, 54, 127, 54, SSD1306_WHITE);
-    
-    // Mesh Icon (3 dots connected by lines)
-    display.drawCircle(2, 60, 1, SSD1306_WHITE); // Dot 1
-    display.drawCircle(8, 60, 1, SSD1306_WHITE); // Dot 2
-    display.drawCircle(5, 57, 1, SSD1306_WHITE); // Dot 3
+    display.drawCircle(2, 60, 1, SSD1306_WHITE);
+    display.drawCircle(8, 60, 1, SSD1306_WHITE);
+    display.drawCircle(5, 57, 1, SSD1306_WHITE);
     display.drawLine(2, 60, 5, 57, SSD1306_WHITE);
     display.drawLine(8, 60, 5, 57, SSD1306_WHITE);
 
     display.setTextSize(1);
     display.setCursor(14, 57);
     display.printf("NODES: %u", numNodesInNetwork);
-    //Serial.println("update screen: numNodesInNetwork: " + String(numNodesInNetwork));
-    
-    // Voltage: Bottom Right
     display.setCursor(98, 57);
-    display.printf("%.2fV", getBatteryVoltage());
+    display.printf("%.2fV", voltage);
 
     display.display();
 }
 
 // --- RADIO ---
-void setupRadio(uint8_t nodeID){
-    messagesSent = 0;
-
+void setupRadio(uint8_t address) {
     SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_SS);
 
     // Manual reset of the LoRa radio to ensure a clean state
@@ -131,310 +106,130 @@ void setupRadio(uint8_t nodeID){
     digitalWrite(RFM95_RST, HIGH);
     delay(10);
 
-    pinMode(RFM95_INT, INPUT);
-
-    if(!rf95.init()){
-        Serial.println("RF95 Driver init failed!");
+    if (!manager.init()) {
+        Serial.println("Radio init failed!");
+        while (true) delay(1000);
     }
+    manager.setThisAddress(address);
 
-    // set Radio frequency
-    if (!rf95.setFrequency(915.0)){
-        Serial.println("setFrequency failed");
-    }
-
-    // false = don't use RFO pin, use PA_BOOST (standard for SX1276)
-    rf95.setTxPower(RADIO_POWER, false);
-
-    // This helps the driver align its timing with the hardware
-    if (!rf95.setModemConfig(RH_RF95::Bw125Cr45Sf128)) {
-        Serial.println("Invalid modem config!");
-    }
-
-    manager = new RHMesh(rf95, nodeID);
-
-    if (!manager->init()) {
-        Serial.println("Mesh init failed!");
-        while(true);
-    }
+    // Must come after manager.init(): it re-initializes the driver, resetting these to defaults
+    if (!rf95.setFrequency(RADIO_FREQUENCY_MHZ)) Serial.println("setFrequency failed");
+    rf95.setTxPower(RADIO_POWER, false); // false = use PA_BOOST (standard for SX1276)
+    if (!rf95.setModemConfig(RH_RF95::Bw125Cr45Sf128)) Serial.println("Invalid modem config!");
 }
 
-void receiverListen(void* pvParameters){
-    while(true){
-        uint8_t incoming[RH_MESH_MAX_MESSAGE_LEN];
-        uint8_t len = sizeof(incoming);
-        uint8_t fromAddress;
-        
-        // recvfromAck returns true if addressed for us, if not returns false & forwards to appropriate node.
-        if (manager->recvfromAck(incoming, &len, &fromAddress)){ // true if a message is heard
-            Serial.println("Message received from " + String(fromAddress));
-
-            // translate incoming into a readable mesh packet
-            MeshPacket incomingPacket;
-            if(!deserializePacket(incoming, len, incomingPacket)){
-                Serial.println("Packet Failed to deserialize");
-                continue;
-            }
-
-            // --- CASE 1: UNASSIGNED NODE (ID 254) ---
-            if(fromAddress == UNASSIGNED_ID){
-                Reading* req2Asn = getReadingOfType(incomingPacket.readings, REQUEST_TO_ASSIGN);
-                
-                if(req2Asn){ // Check if it is sending a request to be assigned (if it wasn't requesting assignment, then this will be false)
-                    int nodeIdx = findNodeIndexByMAC(req2Asn->payload.asMAC); 
-                    
-                    if(nodeIdx != -1){
-                        // Node is known, send back its existing ID
-                        Serial.printf("Known MAC found. Re-assigning ID: %d\n", networkDatabase[nodeIdx].nodeID);
-                        sendAssignNodeID(networkDatabase[nodeIdx].nodeID, req2Asn->payload.asMAC); 
-                    }else{
-                        // TODO: eventually we will allow the user to accept the node to be added, for now we will just add it
-                        // Add new node to database & assign it's ID
-                        uint8_t newID = addNodeToNetworkDatabase(incomingPacket);
-                        sendAssignNodeID(newID, req2Asn->payload.asMAC); // Send to broadcast or MAC-specific logic
-                    }
-                } 
-            }else{
-                // --- CASE 2: ASSIGNED NODE ---
-                if(fromAddress > numNodesInNetwork){
-                    // This happens if the Viewer rebooted and lost its memory
-                    // TODO: Tell the node to re-identify or just add it on the fly
-                    
-                }else{
-                    // Update the database with the latest readings
-                    updateDatabase(incomingPacket, fromAddress);
-                }
-            }
-        }
-        vTaskDelay(1 / portTICK_PERIOD_MS); // FEED THE WATCHDOG: This 1ms pause is mandatory on Core 0 otherwise we will be at 100% usage and 
-    }
-}
- 
-void sensorListen(){
-    uint8_t incoming[RH_MESH_MAX_MESSAGE_LEN]; // buffer to hold the raw bytes of any incoming message.
-    uint8_t len = sizeof(incoming);
-    uint8_t fromAddress;
-
-    // recvfromAck returns true if addressed for us, if not returns false & forwards to appropriate node.
-    if (manager->recvfromAck(incoming, &len, &fromAddress)){
-        Serial.println("Message received from " + String(fromAddress));
-
-        // translate incoming into a readable mesh packet
-        MeshPacket incomingPacket;
-        if(!deserializePacket(incoming, len, incomingPacket)){
-            Serial.println("Packet Failed to deserialize");
-        }
-
-        // check if we still need assigned
-        if(nodeID == UNASSIGNED_ID){
-            // ensure sender is correct
-            if(fromAddress == VIEWER_ID){
-                // grab values from transmission
-                Reading* assignedMAC = getReadingOfType(incomingPacket.readings, ASSIGNMENT_MAC);
-                Reading* assignedID = getReadingOfType(incomingPacket.readings, ASSIGNMENT_ID);
-
-                // ensure both readings exist
-                if(assignedID && assignedMAC){
-                    // grab mac
-                    uint8_t sensorMAC[6];
-                    esp_read_mac(sensorMAC, ESP_MAC_WIFI_STA);
-
-                    // check if our mac matches
-                    if(memcmp(assignedMAC->payload.asMAC, sensorMAC, 6) == 0){
-                        // assign your new ID
-                        nodeID = assignedID->payload.asByte;
-                        rf95.setThisAddress(nodeID);
-                        manager->setThisAddress(nodeID);
-                        
-                        Serial.println("Set my ID to: " + String(nodeID));
-
-                        delay(50); // add delay to prevent possibly sending two messages too close together and getting db appending logic to overlap and duplicate node
-                    }
-                }
-            }
-        }else{
-            // normal listen behavior when assigned
-        }
-    }
+// Stamps, serializes and sends a packet; returns an RH_ROUTER_ERROR_* code.
+static uint8_t sendPacket(MeshPacket& packet, uint8_t destination) {
+    packet.messageId = messagesSent++;
+    uint8_t raw[RH_MESH_MAX_MESSAGE_LEN];
+    size_t len = serializePacket(packet, raw, sizeof(raw));
+    if (len == 0) return RH_ROUTER_ERROR_INVALID_LENGTH;
+    return manager.sendtoWait(raw, len, destination);
 }
 
-void sendAssignNodeID(uint8_t desiredID, uint8_t* nodeMAC){
-    // Create readings
-    Reading assignmentIDData;
-    assignmentIDData.type = ASSIGNMENT_ID;
-    assignmentIDData.payload.asByte = desiredID;
+static void sendAssignment(uint8_t id, const uint8_t* mac) {
+    MeshPacket packet = {};
+    packet.readingCount = 2;
+    packet.readings[0].type = ASSIGNMENT_ID;
+    packet.readings[0].payload.asByte = id;
+    packet.readings[1].type = ASSIGNMENT_MAC;
+    memcpy(packet.readings[1].payload.asMAC, mac, 6);
 
-    Reading assignmentMACData;
-    assignmentMACData.type = ASSIGNMENT_MAC;
-    memcpy(assignmentMACData.payload.asMAC, nodeMAC, 6);
-    
-    // Create Packet
-    MeshPacket assignmentPacket;
-    assignmentPacket.messageId = messagesSent++;
-    assignmentPacket.readingCount = 2;
-    assignmentPacket.readings[0] = assignmentIDData;
-    assignmentPacket.readings[1] = assignmentMACData;
-
-    // Serialize Packet
-    uint8_t rawMessage[RH_MESH_MAX_MESSAGE_LEN];
-    uint8_t numBytes = serializePacket(assignmentPacket, rawMessage, RH_MESH_MAX_MESSAGE_LEN);
-
-    Serial.printf("Broadcasting assignment: ID %d to MAC\n", desiredID);
-
-    while(manager->sendtoWait(rawMessage, numBytes, RH_BROADCAST_ADDRESS)){
-        Serial.println("assign send failed!");
+    Serial.printf("Broadcasting assignment: ID %d to %s\n", id, macToString(mac).c_str());
+    for (int attempt = 0; attempt < SEND_ATTEMPTS; attempt++) {
+        if (sendPacket(packet, RH_BROADCAST_ADDRESS) == RH_ROUTER_ERROR_NONE) return;
     }
+    Serial.println("Assignment broadcast failed");
 }
 
-void sendRequestAssignment(){
-    // Create readings
-    Reading request;
-    request.type = REQUEST_TO_ASSIGN;
-    uint8_t sensorMAC[6];
-    esp_read_mac(sensorMAC, ESP_MAC_WIFI_STA);
-    memcpy(request.payload.asMAC, sensorMAC, 6);
-
-    // Create Packet
-    MeshPacket requestPacket;
-    requestPacket.messageId = messagesSent++;
-    requestPacket.readingCount = 1;
-    requestPacket.readings[0] = request;
-
-    // Serialize Packet
-    uint8_t rawMessage[RH_MESH_MAX_MESSAGE_LEN];
-    uint8_t numBytes = serializePacket(requestPacket, rawMessage, RH_MESH_MAX_MESSAGE_LEN);
-    if (numBytes == 0) {
-        Serial.println("Error: Serialization returned 0!");
+static void handleViewerPacket(const uint8_t* raw, uint8_t len, uint8_t from) {
+    MeshPacket packet;
+    if (!deserializePacket(raw, len, packet)) {
+        Serial.printf("Dropped malformed packet from %d\n", from);
         return;
     }
 
-    // send packet
-    bool error = manager->sendtoWait(rawMessage, numBytes, RH_BROADCAST_ADDRESS);
-
-    // Check for error
-    if(error != RH_ROUTER_ERROR_NONE) {
-        Serial.printf("Mesh sendToWait broadcast failed! Error code: %d\n", error);
-    }
-}
-
-bool sendHeartBeat(bool switchState){
-    Serial.println("Sending heartbeat");
-
-    // create readings
-    Reading batteryReading;
-    batteryReading.type = BATTERY_SENSOR;
-    float voltage = getBatteryVoltage();
-    batteryReading.payload.asFloat = voltage;
-    
-    Reading doorReading;
-    doorReading.type = DOOR_SENSOR;
-    doorReading.payload.asBool = switchState;
-
-    // create packet
-    MeshPacket heartBeatPacket;
-    heartBeatPacket.messageId = messagesSent++;
-    heartBeatPacket.readingCount = 2;
-    heartBeatPacket.readings[0] = batteryReading;
-    heartBeatPacket.readings[1] = doorReading;
-
-    // serialize
-    uint8_t rawMessage[RH_MESH_MAX_MESSAGE_LEN];
-    uint8_t numBytesInSerializedPacket = serializePacket(heartBeatPacket, rawMessage, RH_MESH_MAX_MESSAGE_LEN);
-
-    // send packet
-    uint8_t error = manager->sendtoWait(rawMessage, numBytesInSerializedPacket, VIEWER_ID); // send to viewer nodeID
-
-    // Check for error
-    if (error != RH_ROUTER_ERROR_NONE) {
-        Serial.println("Heartbeat message failed. Sending again");
-        return true;
-    }else{
-        Serial.println("Heartbeat message succeeded.");
-    }
-
-    return false;
-}
-
-bool sendReedSwitchMessage(int switchState){
-    // create readings
-    Reading batteryReading;
-    batteryReading.type = BATTERY_SENSOR;
-    float voltage = getBatteryVoltage();
-    batteryReading.payload.asFloat = voltage;
-    
-    Reading doorReading;
-    doorReading.type = DOOR_SENSOR;
-    doorReading.payload.asBool = switchState;
-
-    // create packet
-    MeshPacket doorPacket;
-    doorPacket.messageId = messagesSent++;
-    doorPacket.readingCount = 2;
-    doorPacket.readings[0] = batteryReading;
-    doorPacket.readings[1] = doorReading;
-
-    // serialize
-    uint8_t rawMessage[RH_MESH_MAX_MESSAGE_LEN];
-    uint8_t numBytesInSerializedPacket = serializePacket(doorPacket, rawMessage, RH_MESH_MAX_MESSAGE_LEN);
-
-    // send
-    uint8_t error = manager->sendtoWait(rawMessage, numBytesInSerializedPacket, VIEWER_ID);
-
-    // Check for error
-    if (error != RH_ROUTER_ERROR_NONE) {
-        Serial.println("Door message failed. Sending again");
-        return true;
-    }else{
-        Serial.println("Door message succeeded.");
-    }
-
-    return false;
-}
-
-// --- BATTERY ---
-float getBatteryVoltage(){
-    #define ADC_PIN 35 // Battery is hardwired to GPIO 35 on our T3_v1.6.1 board
-
-    uint16_t raw = analogRead(ADC_PIN); // Read Raw ADC value
-
-    // Convert and return voltage
-    // The board uses a divider that halves the voltage, so we multiply by 2.
-    // 3.3V / 4095 units * 2 (divider) * 1.1 (typical ESP32 calibration)
-    return ((raw / 4095.0) * 3.3 * 2.0 * 1.1);
-}
-
-// TODO: Make this account for non linear discharging
-int getBatteryPercentage(){
-    // Li-ion range: 4.2V (100%) down to 3.2V (0%)
-    int percentage = (int)((getBatteryVoltage() - 3.2) / (4.2 - 3.2) * 100);
-    return(constrain(percentage, 0, 100));
-}
-
-// TODO: Make this account for non linear discharging
-int getBatteryPercentageFromV(float voltage){
-    // Li-ion range: 4.2V (100%) down to 3.2V (0%)
-    int percentage = (int)((voltage - 3.2) / (4.2 - 3.2) * 100);
-    return(constrain(percentage, 0, 100));
-}
-
-void reedSwitchLogic(){
-    // grab door state
-    currentRSState = digitalRead(RS_PIN);
-
-    // Only do something if the state changed
-    if (currentRSState != prevRSState) {
-        if(currentRSState != LOW){
-            // Magnet is NEAR (Completes the circuit to GND)
-            Serial.println("Status: DOOR CLOSED");
-        }else{
-            // Magnet is GONE (Internal pull-up makes it HIGH)
-            Serial.println("Status: DOOR OPEN!");
+    if (from == UNASSIGNED_ID) {
+        const Reading* request = findReading(packet, REQUEST_TO_ASSIGN);
+        if (!request) return;
+        uint8_t id = registerNode(request->payload.asMAC, packet);
+        if (id) {
+            sendAssignment(id, request->payload.asMAC);
+        } else {
+            Serial.println("Network full; ignoring assignment request");
         }
-
-        // send message until it works
-        while(sendReedSwitchMessage(currentRSState));
-
-        // Update the memory
-        prevRSState = currentRSState;
+    } else if (!updateDatabase(packet, from)) {
+        // Happens if the viewer lost its database. TODO: tell the node to re-identify
+        Serial.printf("Ignoring packet from unknown node %d\n", from);
     }
 }
-#pragma endregion
+
+void receiverListen(void* pvParameters) {
+    uint8_t raw[RH_MESH_MAX_MESSAGE_LEN];
+    while (true) {
+        uint8_t len = sizeof(raw);
+        uint8_t from;
+        // true if addressed to us; otherwise the mesh forwards it to the right node
+        if (manager.recvfromAck(raw, &len, &from)) {
+            Serial.printf("Message received from %d\n", from);
+            handleViewerPacket(raw, len, from);
+        }
+        vTaskDelay(1); // yield so the idle task can feed the watchdog
+    }
+}
+
+void sensorListen() {
+    uint8_t raw[RH_MESH_MAX_MESSAGE_LEN];
+    uint8_t len = sizeof(raw);
+    uint8_t from;
+    if (!manager.recvfromAck(raw, &len, &from)) return;
+    Serial.printf("Message received from %d\n", from);
+
+    // The only message a sensor acts on is its ID assignment from the viewer
+    MeshPacket packet;
+    if (nodeID != UNASSIGNED_ID || from != VIEWER_ID || !deserializePacket(raw, len, packet)) return;
+
+    const Reading* id = findReading(packet, ASSIGNMENT_ID);
+    const Reading* mac = findReading(packet, ASSIGNMENT_MAC);
+    uint8_t ownMac[6];
+    readOwnMac(ownMac);
+    if (!id || !mac || memcmp(mac->payload.asMAC, ownMac, 6) != 0) return; // not for us
+    if (id->payload.asByte == 0 || id->payload.asByte == UNASSIGNED_ID) return;
+
+    nodeID = id->payload.asByte;
+    manager.setThisAddress(nodeID);
+    Serial.printf("Set my ID to: %d\n", nodeID);
+}
+
+void sendRequestAssignment() {
+    MeshPacket packet = {};
+    packet.readingCount = 1;
+    packet.readings[0].type = REQUEST_TO_ASSIGN;
+    readOwnMac(packet.readings[0].payload.asMAC);
+
+    uint8_t error = sendPacket(packet, RH_BROADCAST_ADDRESS);
+    if (error != RH_ROUTER_ERROR_NONE) Serial.printf("Assignment request failed (error %d)\n", error);
+}
+
+bool sendStatus(bool doorClosed) {
+    MeshPacket packet = {};
+    packet.readingCount = 2;
+    packet.readings[0].type = BATTERY_SENSOR;
+    packet.readings[0].payload.asFloat = getBatteryVoltage();
+    packet.readings[1].type = DOOR_SENSOR;
+    packet.readings[1].payload.asBool = doorClosed;
+
+    bool ok = sendPacket(packet, VIEWER_ID) == RH_ROUTER_ERROR_NONE;
+    Serial.printf("Status message (door %s) %s\n", doorClosed ? "closed" : "open", ok ? "succeeded" : "failed");
+    return ok;
+}
+
+// --- MISC ---
+void readOwnMac(uint8_t* mac) {
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+}
+
+float getBatteryVoltage() {
+    // The board's divider halves the battery voltage; analogReadMilliVolts applies the ADC calibration
+    return analogReadMilliVolts(BATTERY_PIN) * 2 / 1000.0f;
+}

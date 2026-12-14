@@ -1,181 +1,115 @@
 #include "hardware_manager.h"
 #include "database_manager.h"
 
-uint8_t nodeID                          = UNASSIGNED_ID;
-unsigned long currentMS                 = 0;
-const unsigned long oneMinInterval      = 60000;
-unsigned long lastHeartBeat             = 0;
+/*
+   IMPORTANT NOTE REGARDING COMMS:
+   loop() must run as fast as possible. Never delay() or block in it, or the
+   node is "deaf" to the radio for that time.
+*/
 
-// sensor node
+// --- sensor node ---
 #ifdef NODE_TYPE_SENSOR
-unsigned long lastRSMS                  = 0; // last reed switch reading
-const unsigned long fiftyMSInterval     = 50; 
-const unsigned long tenSecInterval      = 10000;
-unsigned long lastReq                   = 0; // last requestAssignment function call
-SensorType sensor; // holds the type of sensor
+static const unsigned long ASSIGN_RETRY_MS  = 10000;
+static const unsigned long HEARTBEAT_MS     = 60000;
+static const unsigned long SEND_RETRY_MS    = 1000;
+static const unsigned long DEBOUNCE_MS      = 50;
+
+static unsigned long lastRequest    = 0;
+static unsigned long lastReport     = 0; // last status the viewer acknowledged
+static unsigned long lastAttempt    = 0; // last status send attempt
+static unsigned long lastDoorChange = 0;
+static int lastDoorReading          = -1;
+static int reportedDoor             = -1; // -1 forces a report as soon as we are assigned
+
 void setup() {
     Serial.begin(115200);
-
-    setupRadio(nodeID);
-
-    // TODO: Add logic to decide what kind of sensor node
-
-    // Door logic
-    pinMode(RS_PIN, INPUT_PULLUP); // set the reed switch's pin's mode
-
-    // TODO: Cam logic
+    pinMode(RS_PIN, INPUT_PULLUP);
+    setupRadio(UNASSIGNED_ID);
+    // TODO: decide what kind of sensor node this is (door, camera)
 }
 
 void loop() {
-    /*
-       IMPORTANT NOTE REGARDING COMMS:
-       The loop() needs to run as fast as possible. If you put a delay() 
-       at the end of the loop, our node will be "deaf" during that delay.
-    */
-    currentMS = millis();
-
     sensorListen();
-    
-    // requests assignment every 10 seconds while we aren't connected to the network.
-    if(nodeID == UNASSIGNED_ID && (currentMS - lastReq > tenSecInterval)){
-        lastReq = millis();
-        Serial.println("Requesting Assignment");
-        sendRequestAssignment();
+    unsigned long now = millis();
+
+    if (nodeID == UNASSIGNED_ID) {
+        if (lastRequest == 0 || now - lastRequest >= ASSIGN_RETRY_MS) {
+            lastRequest = now;
+            Serial.println("Requesting Assignment");
+            sendRequestAssignment();
+        }
+        return;
     }
 
-    // send heartbeat every min ((if its been a minute OR if its hasn't been on for a min & we haven't sent a heartbeat yet) AND we are assigned)
-    if((currentMS - lastHeartBeat > oneMinInterval || currentMS < oneMinInterval && lastHeartBeat == 0) && nodeID != UNASSIGNED_ID){
-        lastHeartBeat = millis();
-        
-        while(sendHeartBeat(currentRSState)); // continuously send until it succeeds. 
+    // Debounce: trust a door reading only once it has been stable for DEBOUNCE_MS
+    int door = digitalRead(RS_PIN);
+    if (door != lastDoorReading) {
+        lastDoorReading = door;
+        lastDoorChange = now;
     }
-    
-    // reed switch logic
-    if(nodeID != UNASSIGNED_ID){
-        // delay prevents bouncing
-        if(currentMS - lastRSMS > fiftyMSInterval){
-            reedSwitchLogic();
+    bool doorChanged = now - lastDoorChange >= DEBOUNCE_MS && door != reportedDoor;
+    bool heartbeatDue = now - lastReport >= HEARTBEAT_MS;
+
+    // Report door changes and a once-a-minute heartbeat; retry failures without blocking
+    if ((doorChanged || heartbeatDue) && now - lastAttempt >= SEND_RETRY_MS) {
+        lastAttempt = now;
+        if (sendStatus(door == HIGH)) {
+            reportedDoor = door;
+            lastReport = now;
         }
     }
-    
 }
 #endif
 
 // --- viewing node ---
 #ifdef NODE_TYPE_VIEWER
 #include "web_server.h"
-#include <DNSServer.h>
 
-static AsyncWebServer server(HTTP_PORT);
-unsigned long lastScreenMS      = 0;
-unsigned long lastDBMS          = 0;
-const long fiveMinInterval      = 300000;
-const long fiveSecInterval      = 5000;
-String WiFiPassword             = "password";
+static const unsigned long SCREEN_REFRESH_MS    = 5000;
+static const unsigned long VIEWER_HEARTBEAT_MS  = 60000;
 
-DNSServer dnsServer;
-#define DNS_PORT 53
-unsigned long previousMillis = 0;
-// holds the time of the last screen update; used to check if we need to update screen again
-unsigned long lastScreenUpdate = 0;
+static unsigned long lastScreenUpdate   = 0;
+static unsigned long lastHeartBeat      = 0;
 
-void setup(){
+void setup() {
     Serial.begin(115200);
 
     #ifndef WEB_TEST_MODE
         setupScreen();
     #endif
 
-    // initialize the mutex to protect db shared btwn cores
-    meshMutex = xSemaphoreCreateMutex();
-
-    // start LittleFS. Halt if failed
-    if (!LittleFS.begin(true)){
+    if (!initDatabase()) {
         Serial.println("An error occurred while mounting LittleFS");
-        while(true);
+        while (true) delay(1000);
     }
+    nodeID = VIEWER_ID;
+    updateViewerRecord();
 
-    nodeID = VIEWER_ID; // hard set the nodeID of the viewing node to one
     #ifndef WEB_TEST_MODE
         setupRadio(nodeID);
-        // run the listen function exclusively on core 0
-        xTaskCreatePinnedToCore(
-            receiverListen,
-            "ReceiverListenTask",
-            5000,
-            NULL,
-            1,
-            NULL,
-            0
-        );
+        // radio runs on core 0 so the web server and screen never make it miss packets
+        xTaskCreatePinnedToCore(receiverListen, "ReceiverListenTask", 8192, NULL, 1, NULL, 0);
     #endif
 
-    // start access point
-    WiFi.softAP("Range-Sentinel-Gateway", WiFiPassword); // (SSID, Password)
-    Serial.print("Access IP Address: ");
-    Serial.println(WiFi.softAPIP());  // should default to 192.168.4.1
-
-    dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
-    startWebServer(&server);
-
-    // create NodeStatus for viewer node
-    NodeRecord viewerNode;
-    uint8_t sensorMAC[6];
-    esp_read_mac(sensorMAC, ESP_MAC_WIFI_STA);
-    memcpy(viewerNode.MACAddress, sensorMAC, 6);
-    viewerNode.lastSeen = millis();
-    viewerNode.nodeID = VIEWER_ID;
-    memcpy(viewerNode.nodeName, "Viewing Node", 20);
-
-    // create voltage reading
-    Reading r;
-    r.type = BATTERY_SENSOR;
-    r.payload.asFloat = getBatteryVoltage();
-    
-    // create meshpacket
-    MeshPacket fakePacket;
-    fakePacket.readingCount = 1;
-    fakePacket.messageId = 1;
-    fakePacket.readings[0] = r;
-
-    viewerNode.lastPacket = fakePacket;
-    
-    appendToNetwork(viewerNode);
-    numNodesInNetwork++;
-    //Serial.println("Viewer node just added to db. numNodes in Network: " + String(numNodesInNetwork));
+    startNetwork();
 }
 
 void loop() {
-    currentMS = millis();
-    
-    // update OLED screen
+    unsigned long now = millis();
+
     #ifndef WEB_TEST_MODE
-        if(currentMS - lastScreenUpdate > fiveSecInterval){ // if it has been 5 sec since the last screen update
+        if (now - lastScreenUpdate >= SCREEN_REFRESH_MS) {
+            lastScreenUpdate = now;
             updateScreen();
-            lastScreenUpdate = millis();
         }
     #endif
 
-    dnsServer.processNextRequest();
-
-    // TODO: Add logic that prevents this from updating if there haven't been any changes
-    // periodic saving
-    if (currentMS - lastDBMS >= fiveMinInterval){
-        if(needsPersistence){
-            saveDatabaseToFS();
-            lastDBMS = currentMS;
-        }
+    if (now - lastHeartBeat >= VIEWER_HEARTBEAT_MS) {
+        lastHeartBeat = now;
+        updateViewerRecord();
     }
 
-    // send heartbeat every min
-    if(currentMS - lastHeartBeat > oneMinInterval){
-        lastHeartBeat = millis();
-        Serial.println("Heartbeat Viewer update");
-        viewerHeartBeatUpdate();
-        //Serial.println("heartbeat numNodesInNetwork: " + String(numNodesInNetwork));
-    }
-
-    ws.cleanupClients();
+    serviceNetwork();
+    serviceDatabase();
 }
-
 #endif

@@ -11,13 +11,6 @@
         .chosenFont {
             font-family: helvetica;
         }
-        .highlight {
-            box-shadow: 0 0 20px red;
-            transition: 0.3s ease-in-out;
-        }
-        .dropdown-toggle::after {
-            display: none !important;
-        }
     </style>
 </head>
 <body style="background-color: #f9f7f2;">
@@ -31,17 +24,12 @@
             </a>
             <div>
                 <div class="btn-group dropstart" id="action_items"> <!-- button to open notification dropdown -->
-                    <button type="button" class="btn p-0 border-0 bg-transparent dropdown-toggle::after" data-bs-toggle="dropdown" data-bs-auto-close="inside" aria-expanded="false">
+                    <button type="button" class="btn p-0 border-0 bg-transparent" data-bs-toggle="dropdown" data-bs-auto-close="inside" aria-expanded="false">
                         <img src="img/notifications.svg" style="margin-right: 10px;" alt="notifications">
                     </button>
-                    <span id="notif-count"class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger"
-                    style="display:none ">
-                    0
-                    </span>
-                    <ul class="dropdown-menu" id="notification-dropdown"> <!-- dropdown menu for notifications -->
-                        
-                    </ul>
-                    <img src="img/notifications_unread.svg" style="margin-right: 10px; display: none;" alt="unread notifications"> <!-- icon for unread notifications -->
+                    <span id="notif-count" class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger"
+                    style="display: none;">0</span>
+                    <ul class="dropdown-menu" id="notification-dropdown"></ul> <!-- dropdown menu for notifications -->
                 </div>
                 <button type="button" class="btn border-0" data-bs-toggle="modal" data-bs-target="#wifiSettings">
                     <img src="img/settings.svg" alt="settings">
@@ -52,7 +40,6 @@
 
     <div class="container g-3 mt-4"> <!-- remember, container -> row -> col -> card -->
         <h1 class="chosenFont" style="color: #2d4739;">Device Status</h1>
-        <button class="btn btn-primary mb-3" id="notif-button" style="display: none;">Get Notif</button> <!-- button to test notification retrieval -->
         <div class="row g-3" id="node-cards"></div> <!-- defines the rows for cards -->
     </div>
 
@@ -68,7 +55,7 @@
                     <h4>Change WiFi Password</h4>
                     <div class="form-group">
                         <label class="m-2" for="wifi-password">New Password:</label>
-                        <input class="form-control" type="password" id="wifi-password">
+                        <input class="form-control" type="password" id="wifi-password" minlength="8" maxlength="63">
                         <small class="form-text text-muted" id="wifi-help"></small>
                     </div>
                     <div class="mt-3">
@@ -85,13 +72,5 @@
     </div>
 
     <script type="module" src="js/main.js"></script>
-
-    <style>
-        .break {
-            background: #a0a0a0;
-            height: 5px;
-            margin: 2em 0 2em 0;
-        }
-    </style>
 </body>
 </html>
